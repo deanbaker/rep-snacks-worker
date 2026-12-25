@@ -8,10 +8,13 @@ GitHub Pages at `dean-baker.com/workouts/`. This Worker only does the parts a st
 - stores push subscriptions in KV (`/api/*`, CORS-limited to `ALLOWED_ORIGINS`)
 - runs a cron every 5 minutes and sends a Web Push when it's :15–:19 past a working hour in that
   device's timezone, or when a snooze comes due
+- retries a push that failed for a temporary reason (network, 429, 5xx) on the next two cron runs,
+  so a reminder is never more than about 15 minutes late
 
 Everything else (exercises, rotation, history) stays in the phone's localStorage. The Worker keeps
-only the subscription, timezone, working hours, the next exercise's label, and when you last did
-one (so it doesn't nag right after).
+only the subscription, timezone, working hours, the next exercise's label (on an easy day, also the
+date and the label to use once it's over), when you last did one (so it doesn't nag right after), and
+any pending snooze or retry.
 
 Web Push (VAPID and aes128gcm encryption) is implemented with WebCrypto in `src/webpush.js`, with no dependencies.
 Requests to anything other than `/api/*` redirect to the app.
@@ -33,6 +36,7 @@ wrangler secret put ENROL_CODE         # the code the app asks for when turning 
 The front end has the Worker URL in `API_BASE` at the top of `workouts/app.js` in the blog repo.
 
 Local dev: `npm run dev`, then `curl localhost:8787/__scheduled` to trigger the cron.
+Tests: `npm test`.
 
 ## Install on iPhone
 

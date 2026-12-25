@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --test-scheduled",
+    "test": "node --test",
     "deploy": "wrangler deploy",
     "vapid": "node scripts/gen-vapid.js"
   }

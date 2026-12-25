@@ -13,6 +13,8 @@ const MAX_SUBS = 10; // it's a personal app: a few devices at most
 const RATE_LIMITED = ["PUT /api/sub", "DELETE /api/sub", "POST /api/snooze", "POST /api/test"];
 
 const SNOOZE_MAX_MIN = 60;
+const CRON_MS = 5 * 60 * 1000; // matches the cron in wrangler.jsonc
+const LATE_MS = 15 * 60 * 1000; // a reminder later than this isn't worth sending
 const RECENT_DONE_MS = 30 * 60 * 1000; // don't nag if you just did one
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -57,8 +59,17 @@ function localTime(ms, tz) {
   return { hour: Number(parts.hour), minute: Number(parts.minute), day: WEEKDAYS.indexOf(parts.weekday) };
 }
 
-function reminderPayload(rec) {
-  const n = rec.next;
+function localDate(ms, tz) {
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" })
+      .formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+function reminderPayload(rec, now) {
+  // An easy day ends at local midnight, even if the app hasn't been opened since to say so.
+  const easyOver = rec.easyDay && localDate(now, rec.prefs.tz) > rec.easyDay;
+  const n = easyOver ? rec.nextAfterEasy : rec.next;
   return {
     title: "Time to move 💪",
     body: n ? `${n.name}${n.detail ? " · " + n.detail : ""}` : "5 minutes. Up you get.",
@@ -110,8 +121,11 @@ async function handleApi(request, env, url) {
         subscription,
         prefs: cleanPrefs(body.prefs),
         next: cleanNext(body.next),
+        easyDay: /^\d{4}-\d{2}-\d{2}$/.test(body.easyDay) ? body.easyDay : null,
+        nextAfterEasy: cleanNext(body.nextAfterEasy),
         lastDoneAt: Number(body.lastDoneAt) || null,
         snoozeUntil: body.clearSnooze ? null : prev?.snoozeUntil ?? null,
+        retryAt: body.clearSnooze ? null : prev?.retryAt ?? null,
       };
       await env.SUBS.put(key, JSON.stringify(rec));
       return json({ ok: true });
@@ -124,42 +138,67 @@ async function handleApi(request, env, url) {
       if (!rec) return json({ error: "not subscribed" }, 404);
       const minutes = Math.min(Math.max(Number(body.minutes) || 10, 1), SNOOZE_MAX_MIN);
       rec.snoozeUntil = Date.now() + minutes * 60 * 1000;
+      rec.retryAt = null;
       await env.SUBS.put(key, JSON.stringify(rec));
       return json({ ok: true, snoozeUntil: rec.snoozeUntil });
     }
     case "POST /api/test": {
       const rec = await env.SUBS.get(key, "json");
       if (!rec) return json({ error: "not subscribed" }, 404);
-      const status = await sendPush(rec.subscription, reminderPayload(rec), env);
+      const status = await sendPush(rec.subscription, reminderPayload(rec, Date.now()), env);
       return json({ ok: status < 300, status });
     }
   }
   return json({ error: "not found" }, 404);
 }
 
-function isDue(rec, now) {
-  if (rec.snoozeUntil) return now >= rec.snoozeUntil - 30_000;
-  const { hour, minute, day } = localTime(now, rec.prefs.tz);
-  if (minute < 15 || minute >= 20) return false; // cron runs every 5 min, so this matches once per hour
-  if (!rec.prefs.days.includes(day)) return false;
-  if (hour < rec.prefs.startHour || hour >= rec.prefs.endHour) return false;
-  return !(rec.lastDoneAt && now - rec.lastDoneAt < RECENT_DONE_MS);
+// If a reminder is due in this cron run, returns when it stops being worth sending, otherwise 0.
+// Each reminder belongs to one run, plus any run a failed push booked with retryAt. So a success
+// needs no KV write, and nothing is sent twice if a write fails.
+function dueUntil(rec, run) {
+  const snooze = rec.snoozeUntil ? Math.ceil((rec.snoozeUntil - 30_000) / CRON_MS) * CRON_MS : 0;
+  if (run < snooze) return 0; // still snoozed, so no hourly reminder either
+  const isDue = (start) => run === start || (run === rec.retryAt && run > start && run < start + LATE_MS);
+  const snoozeDue = isDue(snooze) && !(rec.lastDoneAt >= snooze);
+
+  const { hour, minute, day } = localTime(run, rec.prefs.tz);
+  const quarterPast = run - (minute - 15) * 60 * 1000;
+  const hourlyDue = isDue(quarterPast)
+    && rec.prefs.days.includes(day)
+    && hour >= rec.prefs.startHour && hour < rec.prefs.endHour
+    && !(rec.lastDoneAt && run - rec.lastDoneAt < RECENT_DONE_MS);
+
+  return Math.max(snoozeDue ? snooze + LATE_MS : 0, hourlyDue ? quarterPast + LATE_MS : 0);
+}
+
+async function remind(env, name, run) {
+  const rec = await env.SUBS.get(name, "json");
+  const until = rec ? dueUntil(rec, run) : 0;
+  if (!until) return;
+  let status = 0; // stays 0 if the push throws
+  try {
+    status = await sendPush(rec.subscription, reminderPayload(rec, run), env, { ttl: (until - run) / 1000 });
+  } catch (e) {
+    console.log("push failed", e);
+  }
+  if (status === 404 || status === 410) return env.SUBS.delete(name);
+  const transient = status === 0 || status === 429 || status >= 500;
+  const retryAt = run + CRON_MS;
+  if (!transient || retryAt >= until) return;
+  // The app may have synced, snoozed or unsubscribed during the push. Best effort: KV can take a
+  // minute to show a write made in another location.
+  const fresh = await env.SUBS.get(name, "json");
+  if (!fresh || fresh.snoozeUntil !== rec.snoozeUntil) return;
+  await env.SUBS.put(name, JSON.stringify({ ...fresh, retryAt }));
 }
 
 async function runReminders(env, now) {
+  const run = now - (now % CRON_MS);
   let cursor;
   do {
     const page = await env.SUBS.list({ prefix: "sub:", cursor });
-    await Promise.all(page.keys.map(async ({ name }) => {
-      const rec = await env.SUBS.get(name, "json");
-      if (!rec || !isDue(rec, now)) return;
-      const status = await sendPush(rec.subscription, reminderPayload(rec), env);
-      if (status === 404 || status === 410) return env.SUBS.delete(name);
-      if (rec.snoozeUntil) {
-        rec.snoozeUntil = null;
-        await env.SUBS.put(name, JSON.stringify(rec));
-      }
-    }));
+    await Promise.all(page.keys.map(({ name }) =>
+      remind(env, name, run).catch((e) => console.log("reminder failed", name, e))));
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
 }
@@ -183,7 +222,14 @@ export default {
     if (!url.pathname.startsWith("/api/")) return Response.redirect(env.APP_URL, 302);
     const cors = corsHeaders(request, env);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
-    const res = await handleApi(request, env, url);
+    let res;
+    try {
+      res = await handleApi(request, env, url);
+    } catch (e) {
+      // Without the CORS headers below, the app would see this as a network error.
+      console.log("api error", e);
+      res = json({ error: "server error" }, 500);
+    }
     for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
     return res;
   },
